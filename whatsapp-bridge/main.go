@@ -1136,6 +1136,41 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	}()
 }
 
+// keepAliveTimeoutThreshold is the number of CONSECUTIVE keepalive timeouts the
+// bridge tolerates before forcing a reconnect. whatsmeow only self-heals after
+// KeepAliveMaxFailTime (3 minutes) of failures; we act on the 2nd consecutive
+// timeout (~40-90s) so a silently-dead socket that still reports IsConnected()==true
+// is recycled in under a minute instead of dropping up to 3 minutes of inbound
+// messages on a 24/7 number.
+const keepAliveTimeoutThreshold = 2
+
+// shouldForceReconnectOnKeepAlive reports whether `consecutiveTimeouts` consecutive
+// keepalive timeouts warrant forcing an immediate reconnect. It fires on the
+// threshold and on every timeout after it (so a long stall keeps nudging the
+// reconnect), and never on zero.
+func shouldForceReconnectOnKeepAlive(consecutiveTimeouts int) bool {
+	return consecutiveTimeouts >= keepAliveTimeoutThreshold
+}
+
+// keepAliveTracker holds the bridge's consecutive keepalive-timeout count. It is
+// mutated only from the single AddEventHandler callback goroutine, so it needs no
+// lock (whatsmeow delivers events serially per handler). onTimeout returns true
+// when the caller should force an immediate reconnect.
+type keepAliveTracker struct {
+	count int
+}
+
+// onTimeout records one keepalive timeout and reports whether to force a reconnect now.
+func (k *keepAliveTracker) onTimeout() bool {
+	k.count++
+	return shouldForceReconnectOnKeepAlive(k.count)
+}
+
+// onHealthy clears the streak (called on KeepAliveRestored or Connected).
+func (k *keepAliveTracker) onHealthy() {
+	k.count = 0
+}
+
 func main() {
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
@@ -1258,6 +1293,9 @@ func main() {
 	}
 
 	// Setup event handling for messages and history sync
+	// Tracks consecutive keepalive timeouts so a silently-dead-but-still-"connected" socket
+	// is recycled in <1min instead of waiting whatsmeow's 3min KeepAliveMaxFailTime.
+	kaTracker := &keepAliveTracker{}
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
@@ -1278,6 +1316,22 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
+			kaTracker.onHealthy()
+
+		case *events.KeepAliveTimeout:
+			// Early warning: whatsmeow's ping to the WA server timed out but the socket
+			// object may still report IsConnected()==true. Count consecutive timeouts;
+			// force a reconnect on the 2nd rather than waiting KeepAliveMaxFailTime (3min).
+			logger.Warnf("[KEEPALIVE] timeout (errorCount=%d, lastSuccess=%s) — consecutive=%d",
+				v.ErrorCount, v.LastSuccess.Format(time.RFC3339), kaTracker.count+1)
+			if kaTracker.onTimeout() {
+				logger.Warnf("[KEEPALIVE] %d consecutive timeouts — forcing fast reconnect (not waiting 3min KeepAliveMaxFailTime)", kaTracker.count)
+				go reconnect()
+			}
+
+		case *events.KeepAliveRestored:
+			logger.Infof("[KEEPALIVE] restored — clearing consecutive-timeout counter")
+			kaTracker.onHealthy()
 
 		case *events.Disconnected:
 			logger.Warnf("Disconnected from WhatsApp websocket — will attempt reconnection")

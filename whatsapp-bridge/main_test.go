@@ -343,3 +343,45 @@ func TestWriteStreamReplacedFlag_WritesDuplicateProcessWarning(t *testing.T) {
 		t.Errorf("STREAM_REPLACED must warn about a duplicate process, got: %q", string(b))
 	}
 }
+
+// A single keepalive timeout is an early warning, not yet actionable -- we wait for
+// a 2nd consecutive timeout before forcing a reconnect, to avoid reacting to a
+// one-off blip (whatsmeow pings every 20-30s; one slow ping is normal).
+func TestShouldForceReconnectOnKeepAlive_FiresOnSecond(t *testing.T) {
+	if shouldForceReconnectOnKeepAlive(1) {
+		t.Errorf("1st consecutive timeout should NOT force a reconnect (early warning only)")
+	}
+	if !shouldForceReconnectOnKeepAlive(2) {
+		t.Errorf("2nd consecutive timeout SHOULD force a reconnect")
+	}
+	if !shouldForceReconnectOnKeepAlive(3) {
+		t.Errorf("3rd+ consecutive timeout should still force a reconnect (keep nudging a long stall)")
+	}
+	if shouldForceReconnectOnKeepAlive(0) {
+		t.Errorf("zero timeouts must never force a reconnect")
+	}
+}
+
+// The bridge tracks its OWN consecutive-timeout counter so it can reset on either
+// a KeepAliveRestored or a Connected event. onTimeout increments; onHealthy resets.
+func TestKeepAliveTracker_CounterAndReset(t *testing.T) {
+	var k keepAliveTracker
+
+	if k.onTimeout() { // 1st
+		t.Fatalf("after 1 timeout, must not force reconnect")
+	}
+	if !k.onTimeout() { // 2nd -> fire
+		t.Fatalf("after 2 consecutive timeouts, must force reconnect")
+	}
+	if !k.onTimeout() { // 3rd, still down -> keep firing
+		t.Fatalf("3rd consecutive timeout should still force reconnect")
+	}
+
+	k.onHealthy() // KeepAliveRestored or Connected resets the streak
+	if k.count != 0 {
+		t.Fatalf("onHealthy must reset count to 0, got %d", k.count)
+	}
+	if k.onTimeout() { // back to 1 -> must not fire immediately after a reset
+		t.Fatalf("first timeout after a reset must not force reconnect")
+	}
+}

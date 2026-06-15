@@ -1345,6 +1345,8 @@ func main() {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 			clearNeedsAuthFlag(baseDir)
+			clearClientOutdatedFlag(baseDir)
+			clearStreamReplacedFlag(baseDir)
 		case <-time.After(3 * time.Minute):
 			logger.Errorf("Timeout waiting for QR code scan")
 			return
@@ -1357,6 +1359,8 @@ func main() {
 			return
 		}
 		clearNeedsAuthFlag(baseDir)
+		clearClientOutdatedFlag(baseDir)
+		clearStreamReplacedFlag(baseDir)
 		connected <- true
 	}
 

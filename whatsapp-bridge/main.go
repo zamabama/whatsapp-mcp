@@ -940,6 +940,7 @@ func clearNeedsAuthFlag(baseDir string) {
 var (
 	clientOutdatedMu sync.Mutex
 	clientOutdated   bool
+	streamReplaced   bool
 )
 
 func setClientOutdated(v bool) {
@@ -952,6 +953,21 @@ func isClientOutdated() bool {
 	clientOutdatedMu.Lock()
 	defer clientOutdatedMu.Unlock()
 	return clientOutdated
+}
+
+// streamReplaced is set when another process grabbed this session (440/conflict). Like
+// clientOutdated it gates the health-check reconnect loop so the bridge does not fight the
+// other process into a forced logout. Guarded by the same mutex.
+func setStreamReplaced(v bool) {
+	clientOutdatedMu.Lock()
+	streamReplaced = v
+	clientOutdatedMu.Unlock()
+}
+
+func isStreamReplaced() bool {
+	clientOutdatedMu.Lock()
+	defer clientOutdatedMu.Unlock()
+	return streamReplaced
 }
 
 // writeClientOutdatedFlag drops a store/NEEDS_BUMP file telling the operator the
@@ -1091,7 +1107,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		connected := client.IsConnected()
 		loggedIn := client.IsLoggedIn()
 		status := "ok"
-		if !connected {
+		if isClientOutdated() {
+			// 405: terminal for this binary until whatsmeow is bumped. Most actionable, so
+			// it outranks disconnected/needs_reauth (a 405 also shows as disconnected).
+			status = "client_outdated"
+		} else if !connected {
 			status = "disconnected"
 		} else if !loggedIn {
 			status = "needs_reauth"
@@ -1203,6 +1223,14 @@ func main() {
 		maxBackoff := 5 * time.Minute
 
 		for attempt := 1; ; attempt++ {
+			// A 405 (client outdated) or a replaced stream is terminal for this binary:
+			// every Connect() will get the same rejection, so bail the loop instead of
+			// hammering forever. The defer resets the reconnecting guard. The event cases
+			// set these flags; a human bumps whatsmeow / enforces a single instance, then restarts.
+			if isClientOutdated() || isStreamReplaced() {
+				logger.Warnf("[RECONNECT] suppressed — client outdated (405) or stream replaced by another process; manual intervention required, not retrying")
+				return
+			}
 			logger.Infof("Reconnection attempt %d (backoff %v)...", attempt, backoff)
 			time.Sleep(backoff)
 
@@ -1260,8 +1288,25 @@ func main() {
 			go reconnect()
 
 		case *events.StreamReplaced:
-			logger.Warnf("Stream replaced (another device connected?) — will attempt reconnection")
-			go reconnect()
+			// 440/conflict: ANOTHER process grabbed this session. whatsmeow already called
+			// expectDisconnect() before firing this, so it will NOT auto-reconnect -- and
+			// neither must we. Reconnecting re-grabs the session and creates a replaced
+			// ping-pong that can force a logout on the number.
+			logger.Errorf("Stream replaced — another process is using this session; NOT reconnecting (enforce single instance)")
+			setStreamReplaced(true)
+			writeStreamReplacedFlag(baseDir)
+			sendMacNotification("WhatsApp Bridge", "Stream replaced: another process connected with this WhatsApp session. Not reconnecting. Ensure exactly ONE bridge runs.")
+			// Do NOT reconnect.
+
+		case *events.ClientOutdated:
+			// 405: WhatsApp rejected this build's whatsmeow version. Every reconnect gets the
+			// same 405, so DO NOT spin reconnect() -- set the process-wide flag that gates the
+			// health-check loop, drop NEEDS_BUMP, and alert a human to bump whatsmeow.
+			logger.Errorf("WhatsApp rejected this client as outdated (405) — whatsmeow must be bumped; suppressing reconnect")
+			setClientOutdated(true)
+			writeClientOutdatedFlag(baseDir)
+			sendMacNotification("WhatsApp Bridge", "Client outdated (405). Bump whatsmeow and rebuild the bridge — reconnect is suppressed until then.")
+			// Do NOT reconnect -- a 405 is terminal for THIS binary.
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
@@ -1362,7 +1407,11 @@ func main() {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			if !client.IsConnected() {
+			if isClientOutdated() {
+				logger.Warnf("[HEALTH-CHECK] Client outdated (405) — reconnect suppressed; bump whatsmeow and rebuild")
+			} else if isStreamReplaced() {
+				logger.Warnf("[HEALTH-CHECK] Stream replaced by another process — reconnect suppressed; ensure single instance and restart")
+			} else if !client.IsConnected() {
 				logger.Warnf("[HEALTH-CHECK] Client not connected — triggering reconnect")
 				go reconnect()
 			} else if !client.IsLoggedIn() {

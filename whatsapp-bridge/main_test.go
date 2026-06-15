@@ -8,6 +8,7 @@ import (
 	"time"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -427,5 +428,22 @@ func TestNewMessageStoreAt_HasDirectPathColumn(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("messages table missing direct_path column")
+	}
+}
+
+// WP-H6: senderJID must return the FULL sender JID (user@server), not the bare User part,
+// so the MCP reader (whatsapp.py get_sender_name) and the agent's InboundMessage.sender can
+// branch on the '@lid' vs '@s.whatsapp.net' form for LID/PN resolution.
+func TestSenderJID_KeepsFullLIDForm(t *testing.T) {
+	j := types.JID{User: "215680423059643", Server: types.HiddenUserServer} // "@lid"
+	if got := senderJID(j); got != "215680423059643@lid" {
+		t.Errorf("senderJID(@lid) = %q, want %q", got, "215680423059643@lid")
+	}
+}
+
+func TestSenderJID_KeepsFullPhoneForm(t *testing.T) {
+	j := types.JID{User: "27820001111", Server: types.DefaultUserServer} // "@s.whatsapp.net"
+	if got := senderJID(j); got != "27820001111@s.whatsapp.net" {
+		t.Errorf("senderJID(@s.whatsapp.net) = %q, want %q", got, "27820001111@s.whatsapp.net")
 	}
 }

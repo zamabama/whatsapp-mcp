@@ -622,10 +622,22 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// senderJID returns the full sender JID string (user@server, e.g. "...@lid" or
+// "...@s.whatsapp.net"). We deliberately keep the SERVER part: the MCP reader
+// (whatsapp.py:get_sender_name) and the agent's InboundMessage.sender branch on the
+// '@lid' vs '@s.whatsapp.net' form to drive LID->phone resolution, and a bare User part
+// defeats both branches. types.JID.String() renders user@server; an empty JID renders "".
+func senderJID(j types.JID) string {
+	if j.IsEmpty() {
+		return ""
+	}
+	return j.String()
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	chatJID := msg.Info.Chat.String()
-	sender := msg.Info.Sender.User
+	sender := senderJID(msg.Info.Sender)
 
 	// Extract text content and media info FIRST — these are pure data extraction, cannot fail
 	content := extractTextContent(msg.Message)

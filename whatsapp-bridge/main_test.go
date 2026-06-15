@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -306,4 +308,38 @@ func TestNewMessageStoreAt_MigrationIdempotent(t *testing.T) {
 		t.Fatalf("second open (migration not idempotent): %v", err)
 	}
 	s2.Close()
+}
+
+// WP-H1: a 405 "client outdated" rejection must drop a NEEDS_BUMP flag telling the
+// operator the exact remediation, so the silent reconnect loop is no longer silent.
+func TestWriteClientOutdatedFlag_WritesFileWithBumpInstruction(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "store"), 0755); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+	writeClientOutdatedFlag(base)
+	b, err := os.ReadFile(filepath.Join(base, "store", "NEEDS_BUMP"))
+	if err != nil {
+		t.Fatalf("NEEDS_BUMP not written: %v", err)
+	}
+	if !strings.Contains(string(b), "go get -u go.mau.fi/whatsmeow") {
+		t.Errorf("NEEDS_BUMP must tell the operator the exact bump command, got: %q", string(b))
+	}
+}
+
+// WP-H1: a replaced stream (another process grabbed this session) must drop a
+// STREAM_REPLACED flag warning about the duplicate process; the bridge must NOT reconnect.
+func TestWriteStreamReplacedFlag_WritesDuplicateProcessWarning(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "store"), 0755); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+	writeStreamReplacedFlag(base)
+	b, err := os.ReadFile(filepath.Join(base, "store", "STREAM_REPLACED"))
+	if err != nil {
+		t.Fatalf("STREAM_REPLACED not written: %v", err)
+	}
+	if !strings.Contains(string(b), "another process") {
+		t.Errorf("STREAM_REPLACED must warn about a duplicate process, got: %q", string(b))
+	}
 }

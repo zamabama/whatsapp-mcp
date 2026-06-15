@@ -932,6 +932,61 @@ func clearNeedsAuthFlag(baseDir string) {
 	os.Remove(filepath.Join(baseDir, "store", "NEEDS_AUTH"))
 }
 
+// clientOutdated is a process-wide flag set when the WhatsApp server rejects this
+// build with a 405 ConnectFailureClientOutdated. The whatsmeow version baked into
+// this binary is too old; the bridge must STOP reconnecting (every attempt gets the
+// same 405) and a human must `go get -u go.mau.fi/whatsmeow@latest` and rebuild.
+// Read/written under clientOutdatedMu so the health endpoint and event handler don't race.
+var (
+	clientOutdatedMu sync.Mutex
+	clientOutdated   bool
+)
+
+func setClientOutdated(v bool) {
+	clientOutdatedMu.Lock()
+	clientOutdated = v
+	clientOutdatedMu.Unlock()
+}
+
+func isClientOutdated() bool {
+	clientOutdatedMu.Lock()
+	defer clientOutdatedMu.Unlock()
+	return clientOutdated
+}
+
+// writeClientOutdatedFlag drops a store/NEEDS_BUMP file telling the operator the
+// exact remediation (bump whatsmeow + rebuild). Mirrors writeNeedsAuthFlag's shape.
+func writeClientOutdatedFlag(baseDir string) {
+	flagPath := filepath.Join(baseDir, "store", "NEEDS_BUMP")
+	os.WriteFile(flagPath, []byte(fmt.Sprintf(
+		"WhatsApp rejected this build as outdated (405) since %s\n"+
+			"The whatsmeow version in this binary is too old. To fix:\n"+
+			"  cd %s && go get -u go.mau.fi/whatsmeow && go build && restart the bridge\n",
+		time.Now().Format(time.RFC3339), baseDir)), 0644)
+}
+
+// clearClientOutdatedFlag removes the NEEDS_BUMP file after a successful (re)connect.
+func clearClientOutdatedFlag(baseDir string) {
+	os.Remove(filepath.Join(baseDir, "store", "NEEDS_BUMP"))
+}
+
+// writeStreamReplacedFlag drops a store/STREAM_REPLACED file. A replaced stream means
+// ANOTHER process connected with this session (the 440/conflict signal). The bridge must
+// NOT reconnect -- doing so fights the other process and can force a logout on the number.
+func writeStreamReplacedFlag(baseDir string) {
+	flagPath := filepath.Join(baseDir, "store", "STREAM_REPLACED")
+	os.WriteFile(flagPath, []byte(fmt.Sprintf(
+		"Stream replaced at %s: another process connected with this WhatsApp session.\n"+
+			"This bridge stopped reconnecting to avoid a conflict/forced-logout on the number.\n"+
+			"Ensure only ONE bridge process runs this session, then restart this bridge.\n",
+		time.Now().Format(time.RFC3339))), 0644)
+}
+
+// clearStreamReplacedFlag removes the STREAM_REPLACED file after a clean (re)connect.
+func clearStreamReplacedFlag(baseDir string) {
+	os.Remove(filepath.Join(baseDir, "store", "STREAM_REPLACED"))
+}
+
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {

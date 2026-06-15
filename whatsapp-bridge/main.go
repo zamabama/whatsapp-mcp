@@ -905,10 +905,12 @@ func extractDirectPathFromURL(url string) string {
 
 	pathPart := parts[1]
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
+	// IMPORTANT: keep the query string. WhatsApp's directPath includes the auth
+	// params (?ccb=...&oh=...&oe=...&_nc_sid=...) that authorize the CDN fetch.
+	// whatsmeow builds the download URL as "https://<freshHost><directPath>&hash=...",
+	// (see whatsmeow download.go DownloadMediaWithPath), so the query must already
+	// be present. Stripping it produced an unauthenticated, malformed URL with no
+	// "?" separator, and the CDN returned HTTP 403.
 	return "/" + pathPart
 }
 

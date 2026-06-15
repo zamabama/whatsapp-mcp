@@ -130,6 +130,7 @@ func newMessageStoreAt(dbPath string) (*MessageStore, error) {
 		`ALTER TABLE messages ADD COLUMN quoted_message_id TEXT`,
 		`ALTER TABLE messages ADD COLUMN quoted_text TEXT`,
 		`ALTER TABLE messages ADD COLUMN quoted_sender TEXT`,
+		`ALTER TABLE messages ADD COLUMN direct_path TEXT`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()

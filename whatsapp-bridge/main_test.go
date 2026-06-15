@@ -398,3 +398,34 @@ func TestValidateDownloadedMedia_RejectsEmpty(t *testing.T) {
 		t.Errorf("1-byte media data should pass, got %v", err)
 	}
 }
+
+// WP-H4: the durable direct_path column (whatsmeow's media-retry returns a fresh DirectPath).
+func TestNewMessageStoreAt_HasDirectPathColumn(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := newMessageStoreAt(dbPath)
+	if err != nil {
+		t.Fatalf("newMessageStoreAt: %v", err)
+	}
+	defer store.Close()
+	rows, err := store.db.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		t.Fatalf("table_info: %v", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt interface{}
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if name == "direct_path" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("messages table missing direct_path column")
+	}
+}

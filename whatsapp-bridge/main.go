@@ -788,6 +788,17 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// validateDownloadedMedia rejects a zero-length body. WhatsApp's CDN can answer a
+// download with HTTP 200 and an empty payload (expired/half-evicted media); whatsmeow
+// returns that as a successful (nil-error) download of 0 bytes. Saving it would record a
+// corrupt empty attachment as a success, so the agent "receives" a blank image/PDF.
+func validateDownloadedMedia(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("downloaded media is empty (0 bytes)")
+	}
+	return nil
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message
@@ -881,6 +892,12 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
+	}
+
+	// WP-H4: a 200-but-empty body is a corrupt download, not a success -- fail it so the
+	// agent does not "receive" a blank attachment (and a later retry path can re-fetch).
+	if err := validateDownloadedMedia(mediaData); err != nil {
+		return false, "", "", "", err
 	}
 
 	// Save the downloaded media to file

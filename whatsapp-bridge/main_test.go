@@ -385,3 +385,16 @@ func TestKeepAliveTracker_CounterAndReset(t *testing.T) {
 		t.Fatalf("first timeout after a reset must not force reconnect")
 	}
 }
+
+// WP-H4: an empty (0-byte) download body must be a FAILURE, not a saved success.
+func TestValidateDownloadedMedia_RejectsEmpty(t *testing.T) {
+	if err := validateDownloadedMedia(nil); err == nil {
+		t.Errorf("nil media data should be rejected, got nil error")
+	}
+	if err := validateDownloadedMedia([]byte{}); err == nil {
+		t.Errorf("0-byte media data should be rejected, got nil error")
+	}
+	if err := validateDownloadedMedia([]byte{0x01}); err != nil {
+		t.Errorf("1-byte media data should pass, got %v", err)
+	}
+}

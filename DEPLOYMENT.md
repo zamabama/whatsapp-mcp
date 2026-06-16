@@ -83,3 +83,46 @@ curl -s localhost:8179/api/health   # business
   bridge vs the Python outbound logger). Chronological ordering is normalised on the
   **read** side — `whatsapp.py` wraps every comparison/`ORDER BY` in `datetime()`. Do
   not add timestamp-format comparisons to the Go write path.
+
+## Hardening: whatsmeow bumps, session backup, recovery (WP-H1/H5/H7)
+
+### 405 "client outdated" -> bump whatsmeow
+
+- On a 405 the bridge writes `store/NEEDS_BUMP` (sibling of `NEEDS_AUTH`), STOPS reconnecting
+  (every retry re-fails the same way), alerts, and reports `status: client_outdated` on
+  `/api/health`; it clears NEEDS_BUMP automatically on a clean connect. NEEDS_AUTH = human QR
+  re-scan; NEEDS_BUMP = bump whatsmeow. Never delete the session on a 405.
+- Fix it with the **whatsmeow-bump** job (`.github/workflows/whatsmeow-bump.yml`): runs monthly
+  and on manual `workflow_dispatch` (fire it when you see a 405 / NEEDS_BUMP /
+  `curl localhost:8179/api/health` returns `"status":"client_outdated"`). It `go get -u`s
+  whatsmeow, builds + tests, opens a PR ONLY on green, never touches `main`. Merging is a human
+  step; after merge, rebuild + launchctl-swap BOTH deployments (see "Update both deployments")
+  and confirm `/api/health` status leaves `client_outdated`.
+
+### Daily encrypted off-box session backup
+
+- `whatsapp-bridge/scripts/backup-session.sh` takes a WAL-safe `VACUUM INTO` snapshot of
+  `store/whatsapp.db` (the irreplaceable session keys; messages.db is reconstructible and NOT
+  backed up), AES-256-encrypts it (passphrase in `~/.config/primogen/whatsapp-backup.pass`,
+  NEVER committed), writes it off-box (iCloud Drive default; override `BACKUP_DIR`), keeps 14 days.
+- One-time prereq: `mkdir -p ~/.config/primogen && openssl rand -base64 48 > ~/.config/primogen/whatsapp-backup.pass && chmod 600 ~/.config/primogen/whatsapp-backup.pass`.
+- Schedule per deployment (each has a SEPARATE whatsapp.db), e.g. crontab:
+
+```
+15 4 * * * BRIDGE_DIR=$HOME/.claude/mcp-servers/whatsapp-mcp/whatsapp-bridge DEPLOYMENT_TAG=garuda /bin/bash $HOME/.claude/mcp-servers/whatsapp-mcp/whatsapp-bridge/scripts/backup-session.sh >> /tmp/wa-backup.log 2>&1
+```
+
+  plus an analogous line for the personal deployment (`DEPLOYMENT_TAG=personal`, its own BRIDGE_DIR).
+
+### Restore / re-link from backup
+
+- Verify any snapshot: `scripts/restore-test.sh <file>.db.enc` (or `--selftest` to smoke the pipeline).
+- Recover after a lost/corrupt store: `launchctl unload` the plist, then
+
+```
+openssl enc -d -aes-256-cbc -pbkdf2 -in <snap>.db.enc -out store/whatsapp.db -pass file:~/.config/primogen/whatsapp-backup.pass
+```
+
+  then `launchctl load` and `curl localhost:8179/api/health`. If the snapshot is too stale and
+  WhatsApp has invalidated the linked-device session, fall back to the QR re-scan (NEEDS_AUTH) —
+  the backup minimises but does not always eliminate a re-scan.

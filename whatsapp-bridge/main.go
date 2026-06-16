@@ -944,6 +944,58 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// alertPayload is the JSON body posted to WHATSAPP_ALERT_WEBHOOK on operator-grade events.
+type alertPayload struct {
+	Title    string `json:"title"`
+	Message  string `json:"message"`
+	Severity string `json:"severity"`
+	Version  string `json:"bridge_version"`
+	TS       string `json:"ts"`
+}
+
+// postAlertWebhook POSTs the alert as JSON to url. Empty url is a no-op (webhook unconfigured).
+// Kept separate from env/notification side-effects so it is unit-testable with httptest.
+func postAlertWebhook(c *http.Client, url string, p alertPayload) error {
+	if url == "" {
+		return nil
+	}
+	p.Version = bridgeVersion
+	if p.TS == "" {
+		p.TS = time.Now().Format(time.RFC3339)
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// alert is the single operator-alert entrypoint used by the event handler. It always fires the
+// local macOS notification and, if WHATSAPP_ALERT_WEBHOOK is set, POSTs a JSON alert so a headless
+// host can still page a human. Webhook errors are logged, never propagated -- alerting must not
+// take down the bridge.
+func alert(severity, title, message string) {
+	sendMacNotification(title, message)
+	url := os.Getenv("WHATSAPP_ALERT_WEBHOOK")
+	if url == "" {
+		return
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	if err := postAlertWebhook(client, url, alertPayload{Title: title, Message: message, Severity: severity}); err != nil {
+		fmt.Printf("[ALERT] webhook POST to %s failed: %v\n", url, err)
+	}
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 // sendMacNotification sends a macOS notification via osascript.
 func sendMacNotification(title, message string) {

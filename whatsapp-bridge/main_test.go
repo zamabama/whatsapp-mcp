@@ -1,6 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -445,5 +449,42 @@ func TestSenderJID_KeepsFullPhoneForm(t *testing.T) {
 	j := types.JID{User: "27820001111", Server: types.DefaultUserServer} // "@s.whatsapp.net"
 	if got := senderJID(j); got != "27820001111@s.whatsapp.net" {
 		t.Errorf("senderJID(@s.whatsapp.net) = %q, want %q", got, "27820001111@s.whatsapp.net")
+	}
+}
+
+// WP-H5: postAlertWebhook must POST a JSON alert body to the configured URL.
+func TestPostAlertWebhook_PostsJSON(t *testing.T) {
+	var gotBody []byte
+	var gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCT = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	err := postAlertWebhook(srv.Client(), srv.URL, alertPayload{Title: "WA Bridge", Message: "temp ban", Severity: "critical"})
+	if err != nil {
+		t.Fatalf("postAlertWebhook: %v", err)
+	}
+	if gotCT != "application/json" {
+		t.Errorf("content-type = %q, want application/json", gotCT)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(gotBody, &m); err != nil {
+		t.Fatalf("body not JSON: %v (%s)", err, gotBody)
+	}
+	if m["title"] != "WA Bridge" || m["message"] != "temp ban" || m["severity"] != "critical" {
+		t.Errorf("payload fields = %+v", m)
+	}
+	if m["ts"] == nil || m["ts"] == "" {
+		t.Errorf("missing ts in %+v", m)
+	}
+}
+
+// An empty URL must be a no-op (no panic, no error) so an unconfigured webhook is silently skipped.
+func TestPostAlertWebhook_EmptyURLNoop(t *testing.T) {
+	if err := postAlertWebhook(http.DefaultClient, "", alertPayload{Title: "x", Message: "y"}); err != nil {
+		t.Errorf("empty URL should be a no-op, got %v", err)
 	}
 }

@@ -944,6 +944,47 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// banGate suppresses bridge-initiated reconnects while a WhatsApp TemporaryBan window is open.
+// Reconnecting into an active temp-ban window can escalate it toward a permanent ban, so both
+// the reconnect loop and the health-check consult allowReconnect() before calling client.Connect().
+type banGate struct {
+	mu       sync.Mutex
+	suppress time.Time // reconnects blocked until this instant; zero == no ban
+	reason   string
+}
+
+// defaultBanWindow is used when the server sends Expire==0 (no explicit duration) -- we still
+// back off conservatively rather than hammering.
+const defaultBanWindow = time.Hour
+
+func (g *banGate) arm(now time.Time, expire time.Duration, reason string) {
+	if expire <= 0 {
+		expire = defaultBanWindow
+	}
+	g.mu.Lock()
+	g.suppress = now.Add(expire)
+	g.reason = reason
+	g.mu.Unlock()
+}
+
+func (g *banGate) allowReconnect(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !now.Before(g.suppress)
+}
+
+func (g *banGate) active(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return now.Before(g.suppress)
+}
+
+func (g *banGate) until() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.suppress
+}
+
 // alertPayload is the JSON body posted to WHATSAPP_ALERT_WEBHOOK on operator-grade events.
 type alertPayload struct {
 	Title    string `json:"title"`
@@ -1446,7 +1487,7 @@ func main() {
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
-			sendMacNotification("WhatsApp Bridge", "Session expired! Re-auth needed. Stop the service, run the bridge manually, and scan the QR code.")
+			alert("critical", "WhatsApp Bridge", "Session expired! Re-auth needed. Stop the service, run the bridge manually, and scan the QR code.")
 			writeNeedsAuthFlag(baseDir)
 			// Do NOT reconnect on logout — re-auth is needed
 		}

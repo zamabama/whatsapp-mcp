@@ -488,3 +488,56 @@ func TestPostAlertWebhook_EmptyURLNoop(t *testing.T) {
 		t.Errorf("empty URL should be a no-op, got %v", err)
 	}
 }
+
+// WP-H5 banGate: a fresh gate must allow reconnects.
+func TestBanGate_AllowsByDefault(t *testing.T) {
+	g := &banGate{}
+	if !g.allowReconnect(time.Now()) {
+		t.Error("fresh gate should allow reconnect")
+	}
+}
+
+func TestBanGate_BlocksDuringBan(t *testing.T) {
+	g := &banGate{}
+	now := time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC)
+	g.arm(now, 30*time.Minute, "104: too many same message")
+	if g.allowReconnect(now.Add(5 * time.Minute)) {
+		t.Error("reconnect must be blocked 5min into a 30min ban")
+	}
+	if g.allowReconnect(now.Add(29 * time.Minute)) {
+		t.Error("reconnect must be blocked at 29min of a 30min ban")
+	}
+}
+
+func TestBanGate_AllowsAfterExpiry(t *testing.T) {
+	g := &banGate{}
+	now := time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC)
+	g.arm(now, 30*time.Minute, "104")
+	if !g.allowReconnect(now.Add(31 * time.Minute)) {
+		t.Error("reconnect must be allowed after the ban window elapses")
+	}
+}
+
+func TestBanGate_ZeroExpireUsesDefault(t *testing.T) {
+	g := &banGate{}
+	now := time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC)
+	g.arm(now, 0, "unknown")
+	if g.allowReconnect(now.Add(10 * time.Minute)) {
+		t.Error("zero-Expire ban must apply the conservative default window, not allow immediately")
+	}
+	if !g.allowReconnect(now.Add(61 * time.Minute)) {
+		t.Error("after the 1h default window the gate should clear")
+	}
+}
+
+func TestBanGate_ActiveAndUntilReported(t *testing.T) {
+	g := &banGate{}
+	now := time.Date(2026, 6, 16, 12, 0, 0, 0, time.UTC)
+	g.arm(now, 15*time.Minute, "103")
+	if !g.active(now.Add(time.Minute)) {
+		t.Error("gate should report active during the window")
+	}
+	if !g.until().Equal(now.Add(15 * time.Minute)) {
+		t.Errorf("until() = %v, want %v", g.until(), now.Add(15*time.Minute))
+	}
+}

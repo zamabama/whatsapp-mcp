@@ -1126,7 +1126,7 @@ func clearStreamReplacedFlag(baseDir string) {
 	os.Remove(filepath.Join(baseDir, "store", "STREAM_REPLACED"))
 }
 
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, ban *banGate) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1230,20 +1230,31 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		connected := client.IsConnected()
 		loggedIn := client.IsLoggedIn()
 		status := "ok"
+		banActive := ban.active(time.Now())
 		if isClientOutdated() {
 			// 405: terminal for this binary until whatsmeow is bumped. Most actionable, so
 			// it outranks disconnected/needs_reauth (a 405 also shows as disconnected).
 			status = "client_outdated"
+		} else if banActive {
+			// A temporary ban suppresses reconnects; surface it explicitly so the agent/operator
+			// can tell a ban apart from a plain transient drop.
+			status = "temp_banned"
 		} else if !connected {
 			status = "disconnected"
 		} else if !loggedIn {
 			status = "needs_reauth"
 		}
+		banUntil := ""
+		if banActive {
+			banUntil = ban.until().Format(time.RFC3339)
+		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status":    status,
-			"connected": connected,
-			"logged_in": loggedIn,
-			"version":   bridgeVersion,
+			"status":      status,
+			"connected":   connected,
+			"logged_in":   loggedIn,
+			"version":     bridgeVersion,
+			"temp_banned": banActive,
+			"ban_until":   banUntil,
 		})
 	})
 
@@ -1359,6 +1370,8 @@ func main() {
 	// Reconnection state
 	var reconnectMu sync.Mutex
 	reconnecting := false
+	// WP-H5: suppresses reconnects while a TemporaryBan window is open (hammering can escalate it).
+	ban := &banGate{}
 
 	// reconnect attempts to re-establish the WhatsApp websocket connection with exponential backoff.
 	// It is safe to call from multiple goroutines — only one reconnect loop runs at a time.
@@ -1388,6 +1401,13 @@ func main() {
 			if isClientOutdated() || isStreamReplaced() {
 				logger.Warnf("[RECONNECT] suppressed — client outdated (405) or stream replaced by another process; manual intervention required, not retrying")
 				return
+			}
+			// WP-H5: a TemporaryBan is recoverable but time-bounded -- spin-wait cheaply instead of
+			// hammering Connect() into the ban window (which can escalate it toward permanent).
+			if !ban.allowReconnect(time.Now()) {
+				logger.Warnf("[RECONNECT] suppressed — temporary ban active until %v", ban.until().Format(time.RFC3339))
+				time.Sleep(30 * time.Second)
+				continue
 			}
 			logger.Infof("Reconnection attempt %d (backoff %v)...", attempt, backoff)
 			time.Sleep(backoff)
@@ -1472,7 +1492,7 @@ func main() {
 			logger.Errorf("Stream replaced — another process is using this session; NOT reconnecting (enforce single instance)")
 			setStreamReplaced(true)
 			writeStreamReplacedFlag(baseDir)
-			sendMacNotification("WhatsApp Bridge", "Stream replaced: another process connected with this WhatsApp session. Not reconnecting. Ensure exactly ONE bridge runs.")
+			alert("critical", "WhatsApp Bridge", "Stream replaced: another process connected with this WhatsApp session. Not reconnecting. Ensure exactly ONE bridge runs.")
 			// Do NOT reconnect.
 
 		case *events.ClientOutdated:
@@ -1482,7 +1502,7 @@ func main() {
 			logger.Errorf("WhatsApp rejected this client as outdated (405) — whatsmeow must be bumped; suppressing reconnect")
 			setClientOutdated(true)
 			writeClientOutdatedFlag(baseDir)
-			sendMacNotification("WhatsApp Bridge", "Client outdated (405). Bump whatsmeow and rebuild the bridge — reconnect is suppressed until then.")
+			alert("critical", "WhatsApp Bridge", "Client outdated (405). Bump whatsmeow and rebuild the bridge — reconnect is suppressed until then.")
 			// Do NOT reconnect -- a 405 is terminal for THIS binary.
 
 		case *events.LoggedOut:
@@ -1490,6 +1510,20 @@ func main() {
 			alert("critical", "WhatsApp Bridge", "Session expired! Re-auth needed. Stop the service, run the bridge manually, and scan the QR code.")
 			writeNeedsAuthFlag(baseDir)
 			// Do NOT reconnect on logout — re-auth is needed
+
+		case *events.TemporaryBan:
+			// Arm the gate so the reconnect loop + health-check stop hammering Connect() into the
+			// ban window (which can escalate a temp ban toward permanent). v.Expire may be 0 if the
+			// server omitted it; banGate.arm applies a conservative default then.
+			ban.arm(time.Now(), v.Expire, v.Code.String())
+			logger.Errorf("TEMPORARY BAN: %s — suppressing reconnects until %v", v.String(), ban.until().Format(time.RFC3339))
+			alert("critical", "WhatsApp Bridge", fmt.Sprintf("Temporary ban: %s. Reconnects suppressed until %s.", v.String(), ban.until().Format(time.RFC3339)))
+
+		case *events.ConnectFailure:
+			// An unknown connect failure (the known ones surface as LoggedOut/ClientOutdated/
+			// TemporaryBan already). Surface it so a human sees a novel failure reason.
+			logger.Errorf("Connect failure: reason=%s message=%q", v.Reason.String(), v.Message)
+			alert("warning", "WhatsApp Bridge", fmt.Sprintf("Connect failure: %s %s", v.Reason.String(), v.Message))
 		}
 	})
 
@@ -1567,7 +1601,7 @@ func main() {
 	if err := os.WriteFile(filepath.Join(storeDir, "bridge_port.txt"), []byte(strconv.Itoa(port)), 0644); err != nil {
 		logger.Warnf("Failed to write bridge_port.txt: %v", err)
 	}
-	startRESTServer(client, messageStore, port)
+	startRESTServer(client, messageStore, port, ban)
 
 	// --- Periodic WAL checkpoint goroutine ---
 	// Ensures the Python MCP reader (which opens a separate connection) always sees
@@ -1593,8 +1627,12 @@ func main() {
 			} else if isStreamReplaced() {
 				logger.Warnf("[HEALTH-CHECK] Stream replaced by another process — reconnect suppressed; ensure single instance and restart")
 			} else if !client.IsConnected() {
-				logger.Warnf("[HEALTH-CHECK] Client not connected — triggering reconnect")
-				go reconnect()
+				if !ban.allowReconnect(time.Now()) {
+					logger.Warnf("[HEALTH-CHECK] Client not connected but temp-ban active until %v — NOT reconnecting", ban.until().Format(time.RFC3339))
+				} else {
+					logger.Warnf("[HEALTH-CHECK] Client not connected — triggering reconnect")
+					go reconnect()
+				}
 			} else if !client.IsLoggedIn() {
 				logger.Warnf("[HEALTH-CHECK] Client connected but not logged in — may need re-auth")
 			}

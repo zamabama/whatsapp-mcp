@@ -1,0 +1,55 @@
+name: whatsmeow-bump
+on:
+  schedule:
+    - cron: '0 2 1 * *'   # 02:00 UTC on the 1st of each month
+  workflow_dispatch:        # manual / on-405 trigger
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the bump branch
+      pull-requests: write  # open the PR
+    defaults:
+      run:
+        working-directory: whatsapp-bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+      - name: Record current whatsmeow version
+        id: before
+        run: echo "v=$(go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)" >> "$GITHUB_OUTPUT"
+      - name: Bump whatsmeow (and util) to latest
+        run: |
+          go get -u go.mau.fi/whatsmeow@latest
+          go get -u go.mau.fi/util@latest
+          go mod tidy
+      - name: Record new whatsmeow version
+        id: after
+        run: echo "v=$(go list -m -f '{{.Version}}' go.mau.fi/whatsmeow)" >> "$GITHUB_OUTPUT"
+      - name: Build (catches breaking API changes, e.g. new context.Context params)
+        run: go build -o /tmp/whatsapp-bridge .
+      - name: Test
+        run: go test ./...
+      - name: Open PR only if version changed and build+test were green
+        if: steps.before.outputs.v != steps.after.outputs.v
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: auto/whatsmeow-bump
+          base: main
+          commit-message: 'deps: bump whatsmeow ${{ steps.before.outputs.v }} -> ${{ steps.after.outputs.v }}'
+          title: 'deps: bump whatsmeow to ${{ steps.after.outputs.v }}'
+          body: |
+            Automated whatsmeow bump (monthly schedule / on-405 manual dispatch).
+            **Build + `go test ./...` passed in CI before this PR was opened.**
+            Carries the new WhatsApp client-version string that fixes 405 "client outdated".
+            Before merging into the deploy `main`, follow DEPLOYMENT.md: rebuild the binary in
+            BOTH deployment dirs and launchctl-swap, then `curl localhost:8179/api/health` and
+            confirm `status` is no longer `client_outdated` (the bridge clears NEEDS_BUMP on a
+            clean connect).
+            Watch for breaking Go API changes (context.Context was added to
+            sqlstore.New / GetFirstDevice / Download in past bumps).
+          add-paths: |
+            whatsapp-bridge/go.mod
+            whatsapp-bridge/go.sum

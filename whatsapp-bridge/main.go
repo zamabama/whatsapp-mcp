@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -414,6 +415,46 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+}
+
+// PresenceRequest represents the request body for the chat-presence (typing indicator) API.
+// State is "composing" (shows "typing..." to the recipient) or "paused".
+type PresenceRequest struct {
+	Recipient string `json:"recipient"`
+	State     string `json:"state"`
+}
+
+// sendChatPresence fires the WhatsApp chat-presence ("typing..."/"paused") indicator to a chat.
+// The account must broadcast availability for the indicator to render, so we send Presence
+// Available first (best-effort). Used by the agent to show "typing..." while it builds a reply.
+func sendChatPresence(client *whatsmeow.Client, recipient string, state string) (bool, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
+	}
+
+	var recipientJID types.JID
+	var err error
+	if strings.Contains(recipient, "@") {
+		recipientJID, err = types.ParseJID(recipient)
+		if err != nil {
+			return false, fmt.Sprintf("Error parsing JID: %v", err)
+		}
+	} else {
+		recipientJID = types.JID{User: recipient, Server: "s.whatsapp.net"}
+	}
+
+	chatState := types.ChatPresenceComposing
+	if state == "paused" {
+		chatState = types.ChatPresencePaused
+	}
+
+	// Chat presence only renders if the account is broadcasting availability. Best-effort: an
+	// Available error must not block the typing call.
+	_ = client.SendPresence(context.Background(), types.PresenceAvailable)
+	if err := client.SendChatPresence(context.Background(), recipientJID, chatState, types.ChatPresenceMediaText); err != nil {
+		return false, fmt.Sprintf("Error sending chat presence: %v", err)
+	}
+	return true, fmt.Sprintf("presence %s sent to %s", chatState, recipientJID.String())
 }
 
 // Function to send a WhatsApp message
@@ -1027,6 +1068,7 @@ func postAlertWebhook(c *http.Client, url string, p alertPayload) error {
 // take down the bridge.
 func alert(severity, title, message string) {
 	sendMacNotification(title, message)
+	notifyPushover(severity, title, message)
 	url := os.Getenv("WHATSAPP_ALERT_WEBHOOK")
 	if url == "" {
 		return
@@ -1042,6 +1084,59 @@ func alert(severity, title, message string) {
 func sendMacNotification(title, message string) {
 	script := fmt.Sprintf(`display notification "%s" with title "%s" sound name "Glass"`, message, title)
 	exec.Command("osascript", "-e", script).Run()
+}
+
+// pushoverPriority maps an alert severity to a Pushover priority. "critical" becomes an
+// EMERGENCY alert (priority 2) that retries until the operator acknowledges it — so a
+// "bot logged out" page cannot be slept through. Returns (priority, retrySecs, expireSecs).
+func pushoverPriority(severity string) (priority, retry, expire int) {
+	switch severity {
+	case "critical":
+		return 2, 30, 3600 // retry every 30s; stop after 1h or on acknowledgement
+	case "warning":
+		return 1, 0, 0
+	default:
+		return 0, 0, 0
+	}
+}
+
+// postPushover POSTs a message to the Pushover messages API (apiURL injectable for tests).
+// Empty token or user is a no-op (Pushover unconfigured).
+func postPushover(c *http.Client, apiURL, token, user, title, message, severity string) error {
+	if token == "" || user == "" {
+		return nil
+	}
+	priority, retry, expire := pushoverPriority(severity)
+	form := url.Values{}
+	form.Set("token", token)
+	form.Set("user", user)
+	form.Set("title", title)
+	form.Set("message", message)
+	form.Set("priority", strconv.Itoa(priority))
+	if priority == 2 {
+		form.Set("retry", strconv.Itoa(retry))
+		form.Set("expire", strconv.Itoa(expire))
+	}
+	resp, err := c.PostForm(apiURL, form)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// notifyPushover pages the operator's phone(s) via Pushover when PUSHOVER_TOKEN + PUSHOVER_USER
+// are set. Critical alerts go at emergency priority (retry-until-acknowledged). Never fatal.
+func notifyPushover(severity, title, message string) {
+	token := os.Getenv("PUSHOVER_TOKEN")
+	user := os.Getenv("PUSHOVER_USER")
+	if token == "" || user == "" {
+		return
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	if err := postPushover(client, "https://api.pushover.net/1/messages.json", token, user, title, message, severity); err != nil {
+		fmt.Printf("[ALERT] pushover POST failed: %v\n", err)
+	}
 }
 
 // writeNeedsAuthFlag writes a flag file so external tools can detect auth is needed.
@@ -1153,7 +1248,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		// %q quotes the whole reply on ONE log line (newlines -> \n) so the FULL outbound message
+		// is greppable in the logs without it splitting into many lines -- no need to reproduce a
+		// conversation just to read what the bot actually sent.
+		fmt.Printf("OUTBOUND -> %s: %q (media: %q)\n", req.Recipient, req.Message, req.MediaPath)
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
@@ -1171,6 +1269,30 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Success: success,
 			Message: message,
 		})
+	})
+
+	// Handler for the chat-presence (typing indicator) -- the agent fires "composing" at turn
+	// start so the customer sees "typing..." while the reply is built; the reply send clears it.
+	http.HandleFunc("/api/presence", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req PresenceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.Recipient == "" {
+			http.Error(w, "Recipient is required", http.StatusBadRequest)
+			return
+		}
+		success, message := sendChatPresence(client, req.Recipient, req.State)
+		w.Header().Set("Content-Type", "application/json")
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(SendMessageResponse{Success: success, Message: message})
 	})
 
 	// Handler for downloading media
@@ -1506,10 +1628,18 @@ func main() {
 			// Do NOT reconnect -- a 405 is terminal for THIS binary.
 
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
-			alert("critical", "WhatsApp Bridge", "Session expired! Re-auth needed. Stop the service, run the bridge manually, and scan the QR code.")
+			// Capture the EXACT reason code — the single decisive datapoint:
+			// 401 = routine companion unpair (just re-pair); 403/406 = enforcement (investigate first).
+			code := int(v.Reason)
+			note := "routine companion unpair (401) — just re-pair"
+			if code == 403 || code == 406 {
+				note = "ENFORCEMENT (403/406) — investigate BEFORE re-pairing"
+			}
+			msg := fmt.Sprintf("Logged out: reason=%s (%d) onConnect=%v. %s", v.Reason.String(), code, v.OnConnect, note)
+			logger.Warnf("LOGGED OUT: %s", msg)
+			alert("critical", "Primogen bot LOGGED OUT", msg)
 			writeNeedsAuthFlag(baseDir)
-			// Do NOT reconnect on logout — re-auth is needed
+			// Do NOT reconnect on logout — re-pair needed
 
 		case *events.TemporaryBan:
 			// Arm the gate so the reconnect loop + health-check stop hammering Connect() into the
@@ -1540,11 +1670,30 @@ func main() {
 			return
 		}
 
-		// Print QR code for pairing with phone
+		// Pair with the phone. On a headless host (PAIR_PHONE_NUMBER set) request an 8-char
+		// LINKING CODE and page it to the operator via Pushover, instead of a QR nobody can scan.
+		// Per whatsmeow's PairPhone docs: wait for the first qrChan item (connection established)
+		// before calling PairPhone; the "success" event still fires on completion either way.
+		pairNum := os.Getenv("PAIR_PHONE_NUMBER")
+		codeRequested := false
 		for evt := range qrChan {
 			if evt.Event == "code" {
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				if pairNum != "" && !codeRequested {
+					codeRequested = true
+					code, perr := client.PairPhone(context.Background(), pairNum, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+					if perr != nil {
+						logger.Errorf("PairPhone failed (%v) — falling back to QR", perr)
+						fmt.Println("\nScan this QR code with your WhatsApp app:")
+						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+					} else {
+						logger.Warnf("PAIRING CODE: %s", code)
+						alert("critical", "Primogen bot — LINK CODE",
+							fmt.Sprintf("Re-link the bot: on the Galaxy open WhatsApp Business > Linked Devices > Link with phone number, and enter code: %s", code))
+					}
+				} else if pairNum == "" {
+					fmt.Println("\nScan this QR code with your WhatsApp app:")
+					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				}
 			} else if evt.Event == "success" {
 				connected <- true
 				break

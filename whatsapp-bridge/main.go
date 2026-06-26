@@ -1295,6 +1295,18 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(SendMessageResponse{Success: success, Message: message})
 	})
 
+	// Fix D: report whether a chat currently has the customer's INBOUND "typing" (chat-presence)
+	// indicator active, so the agent's inbound debounce can keep waiting while they compose.
+	// GET /api/typing?chat=<jid> -> {"composing": bool}. Read-only; never errors (absent / unknown
+	// chat -> false). `chat` must be the same JID string the messages.db stores (Chat.String()).
+	http.HandleFunc("/api/typing", func(w http.ResponseWriter, r *http.Request) {
+		chat := r.URL.Query().Get("chat")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]bool{
+			"composing": chat != "" && presenceState.isComposing(chat),
+		})
+	})
+
 	// Handler for downloading media
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1426,6 +1438,50 @@ func (k *keepAliveTracker) onTimeout() bool {
 func (k *keepAliveTracker) onHealthy() {
 	k.count = 0
 }
+
+// composingTTL is how long a single "composing" indicator keeps a chat marked as typing. WhatsApp
+// resends "composing" every ~10s while a user types and a "paused" when they stop, so the TTL means
+// a missed "paused" still clears the typing state within this window.
+const composingTTL = 15 * time.Second
+
+// presenceTracker records, per chat JID, when the customer's "composing" (typing) indicator expires.
+// Unlike keepAliveTracker it is read from the HTTP /api/typing goroutine AND written from the
+// AddEventHandler goroutine, so it is mutex-guarded.
+type presenceTracker struct {
+	mu        sync.RWMutex
+	composing map[string]time.Time // chat JID -> expiry instant
+}
+
+func newPresenceTracker() *presenceTracker {
+	return &presenceTracker{composing: make(map[string]time.Time)}
+}
+
+func (p *presenceTracker) setComposingUntil(chat string, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.composing[chat] = until
+}
+
+func (p *presenceTracker) clear(chat string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.composing, chat)
+}
+
+func (p *presenceTracker) isComposingAt(chat string, now time.Time) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	until, ok := p.composing[chat]
+	return ok && now.Before(until)
+}
+
+func (p *presenceTracker) isComposing(chat string) bool {
+	return p.isComposingAt(chat, time.Now())
+}
+
+// presenceState is the process-wide typing tracker: the AddEventHandler goroutine writes it on
+// ChatPresence events; the /api/typing HTTP handler reads it.
+var presenceState = newPresenceTracker()
 
 func main() {
 	// Set up logger
@@ -1574,6 +1630,29 @@ func main() {
 			}
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
+			// Fix D: subscribe to this contact's presence so we receive their typing (chat-presence)
+			// updates. Best-effort; a failure must never affect message handling.
+			if !v.Info.IsFromMe {
+				if err := client.SubscribePresence(context.Background(), v.Info.Chat); err != nil {
+					logger.Debugf("[PRESENCE] SubscribePresence(%s) failed: %v", v.Info.Chat.String(), err)
+				}
+			}
+
+		case *events.ChatPresence:
+			// Fix D: track the customer's typing indicator so the agent's inbound debounce can keep
+			// waiting while they are still composing (even if the buffered text already looks
+			// complete). Keyed by Chat.String() -- IDENTICAL to handleMessage's chatJID -- so it
+			// matches the agent's chat_jid exactly. "composing" arms a TTL; "paused" clears it.
+			chat := v.Chat.String()
+			// Debug level: verified delivery works (composing/paused arrive with the chat @lid);
+			// keep it off the INFO stream so normal traffic does not spam. Bump the logger to DEBUG
+			// to see it again.
+			logger.Debugf("[PRESENCE] chat-presence from %s: state=%s", chat, v.State)
+			if v.State == types.ChatPresenceComposing {
+				presenceState.setComposingUntil(chat, time.Now().Add(composingTTL))
+			} else {
+				presenceState.clear(chat)
+			}
 
 		case *events.HistorySync:
 			// Process history sync events
@@ -1582,6 +1661,13 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			kaTracker.onHealthy()
+			// Fix D: broadcast availability so the WhatsApp server delivers contacts' chat-presence
+			// (typing) events to us -- required to know when a customer is still composing. Best-
+			// effort. NOTE: this makes the account appear "available/online" to contacts while
+			// connected (the trade-off for receiving typing indicators).
+			if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
+				logger.Warnf("[PRESENCE] SendPresence(available) failed: %v", err)
+			}
 
 		case *events.KeepAliveTimeout:
 			// Early warning: whatsmeow's ping to the WA server timed out but the socket

@@ -1617,6 +1617,14 @@ func main() {
 	// Tracks consecutive keepalive timeouts so a silently-dead-but-still-"connected" socket
 	// is recycled in <1min instead of waiting whatsmeow's 3min KeepAliveMaxFailTime.
 	kaTracker := &keepAliveTracker{}
+	// Fix D gate: only the BRAND BOT needs inbound typing-presence (so the agent's debounce waits
+	// while a customer is still typing). Receiving it requires broadcasting "available", which makes
+	// the account show ONLINE to contacts -- NOT wanted on the personal / business bridges. So gate
+	// it behind BRIDGE_INBOUND_TYPING (default off); the Fly bot sets it "true". When off: no
+	// available-broadcast and no presence subscribe -> no online status; /api/typing just reports
+	// false (the tracker never fills). Same binary everywhere (dev parity); behaviour is config-only.
+	inboundTypingEnabled := os.Getenv("BRIDGE_INBOUND_TYPING") == "true"
+	logger.Infof("inbound typing-presence (BRIDGE_INBOUND_TYPING): %v", inboundTypingEnabled)
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
@@ -1630,9 +1638,9 @@ func main() {
 			}
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
-			// Fix D: subscribe to this contact's presence so we receive their typing (chat-presence)
-			// updates. Best-effort; a failure must never affect message handling.
-			if !v.Info.IsFromMe {
+			// Fix D (bot-only, gated): subscribe to this contact's presence so we receive their typing
+			// (chat-presence) updates. Best-effort; a failure must never affect message handling.
+			if inboundTypingEnabled && !v.Info.IsFromMe {
 				if err := client.SubscribePresence(context.Background(), v.Info.Chat); err != nil {
 					logger.Debugf("[PRESENCE] SubscribePresence(%s) failed: %v", v.Info.Chat.String(), err)
 				}
@@ -1661,12 +1669,14 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			kaTracker.onHealthy()
-			// Fix D: broadcast availability so the WhatsApp server delivers contacts' chat-presence
-			// (typing) events to us -- required to know when a customer is still composing. Best-
-			// effort. NOTE: this makes the account appear "available/online" to contacts while
-			// connected (the trade-off for receiving typing indicators).
-			if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
-				logger.Warnf("[PRESENCE] SendPresence(available) failed: %v", err)
+			// Fix D (bot-only, gated): broadcast availability so the WhatsApp server delivers
+			// contacts' chat-presence (typing) events to us -- required to know when a customer is
+			// still composing. This makes the account appear "available/online" to contacts, so it is
+			// ONLY done when BRIDGE_INBOUND_TYPING=true (the brand bot). Best-effort.
+			if inboundTypingEnabled {
+				if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
+					logger.Warnf("[PRESENCE] SendPresence(available) failed: %v", err)
+				}
 			}
 
 		case *events.KeepAliveTimeout:
